@@ -1,0 +1,240 @@
+name: Build Rufus Android APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_file:
+        description: 'Path to Android port ZIP in repo (leave default to auto-detect)'
+        required: false
+        default: 'rufus-android-port.zip'
+      abi:
+        description: 'Target CPU architecture'
+        required: false
+        type: choice
+        default: 'universal'
+        options:
+          - universal
+          - arm64-v8a
+          - armeabi-v7a
+          - x86_64
+      build_type:
+        description: 'Build variant (both are signed & installable)'
+        required: false
+        type: choice
+        default: 'release'
+        options:
+          - release
+          - debug
+      create_release:
+        description: 'Also publish APK as a GitHub Release'
+        required: false
+        type: boolean
+        default: false
+  push:
+    paths:
+      - 'rufus-android-port.zip'
+      - 'android/**'
+      - '.github/workflows/build-android.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    name: Build Rufus Android (${{ inputs.abi || 'universal' }})
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Rufus Fork
+        uses: actions/checkout@v4
+
+      - name: Unpack Rufus Android Port ZIP
+        id: unpack
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_CANDIDATE="${{ inputs.zip_file || 'rufus-android-port.zip' }}"
+
+          if [ -f "$ZIP_CANDIDATE" ]; then
+            echo "Found ZIP archive: $ZIP_CANDIDATE"
+            unzip -o "$ZIP_CANDIDATE" -d .
+          else
+            # Auto-detect any uploaded zip in repo root containing android/settings.gradle.kts
+            FOUND_ZIP=""
+            for z in *.zip; do
+              [ -f "$z" ] || continue
+              if unzip -l "$z" | grep -q "android/settings.gradle.kts"; then
+                FOUND_ZIP="$z"
+                break
+              fi
+            done
+            if [ -n "$FOUND_ZIP" ]; then
+              echo "Auto-detected Android port ZIP: $FOUND_ZIP"
+              unzip -o "$FOUND_ZIP" -d .
+            elif [ -f "android/settings.gradle.kts" ]; then
+              echo "android/ directory is already unpacked in repository."
+            else
+              echo "::error::Could not find rufus-android-port.zip or android/ directory in repository root!"
+              exit 1
+            fi
+          fi
+
+          # Verify upstream Rufus files are present in the fork
+          for req in src/bled/xz_dec_stream.c src/ms-sys/inc/mbr_rufus.h res/uefi/uefi-ntfs.img res/icons/rufus-256.png; do
+            if [ ! -f "$req" ]; then
+              echo "::error::Missing upstream Rufus file: $req (make sure this runs inside a Rufus fork)"
+              exit 1
+            fi
+          done
+
+          # Extract upstream Rufus version from configure.ac
+          RUFUS_VER=$(grep -oP 'AC_INIT\(\[rufus\],\[\K[0-9]+\.[0-9]+' configure.ac || echo "4.17")
+          echo "rufus_version=${RUFUS_VER}" >> "$GITHUB_OUTPUT"
+          echo "Building Rufus Android Port against upstream Rufus v${RUFUS_VER}"
+
+      - name: Sync Upstream Rufus Assets & Icons
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/src/main/assets/rufus/{uefi,freedos,grub2,syslinux}
+          cp -r res/uefi/* android/app/src/main/assets/rufus/uefi/
+          cp -r res/freedos/* android/app/src/main/assets/rufus/freedos/
+          cp -r res/grub2/* android/app/src/main/assets/rufus/grub2/
+          cp -r res/syslinux/* android/app/src/main/assets/rufus/syslinux/
+
+          mkdir -p android/app/src/main/res/mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}
+          cp res/icons/rufus-48.png  android/app/src/main/res/mipmap-mdpi/ic_launcher.png
+          cp res/icons/rufus-72.png  android/app/src/main/res/mipmap-hdpi/ic_launcher.png
+          cp res/icons/rufus-128.png android/app/src/main/res/mipmap-xhdpi/ic_launcher.png
+          cp res/icons/rufus-150.png android/app/src/main/res/mipmap-xxhdpi/ic_launcher.png
+          cp res/icons/rufus-256.png android/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Android NDK 27 & CMake 3.22.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "Using Android SDK at: $SDK_ROOT"
+          yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.0.12077973" \
+            "cmake;3.22.1"
+
+      - name: Prepare APK Signing Keystore
+        id: sign
+        shell: bash
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KS_PATH="${{ runner.temp }}/rufus-release.keystore"
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            echo "Using user-provided GitHub Secret release keystore"
+            echo "$KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
+            echo "RUFUS_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "RUFUS_KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "RUFUS_KEY_ALIAS=${KEY_ALIAS}" >> "$GITHUB_ENV"
+            echo "RUFUS_KEY_PASSWORD=${KEY_PASSWORD}" >> "$GITHUB_ENV"
+          else
+            echo "No custom keystore secret set — generating self-signed release keystore so APK installs immediately!"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storetype PKCS12 \
+              -storepass rufusandroid \
+              -keypass rufusandroid \
+              -alias rufus \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Rufus Android, OU=Community Port, O=Rufus, L=Internet, C=IE"
+            echo "RUFUS_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "RUFUS_KEYSTORE_PASSWORD=rufusandroid" >> "$GITHUB_ENV"
+            echo "RUFUS_KEY_ALIAS=rufus" >> "$GITHUB_ENV"
+            echo "RUFUS_KEY_PASSWORD=rufusandroid" >> "$GITHUB_ENV"
+          fi
+
+      - name: Setup Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Build Signed Android APK
+        working-directory: android
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_TYPE="${{ inputs.build_type || 'release' }}"
+          ABI="${{ inputs.abi || 'universal' }}"
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            TASK="assembleDebug"
+          else
+            TASK="assembleRelease"
+          fi
+          gradle "$TASK" -PrufusAbi="$ABI" --no-daemon --stacktrace
+
+      - name: Package & Checksum Final APK
+        id: pkg
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUILD_TYPE="${{ inputs.build_type || 'release' }}"
+          ABI="${{ inputs.abi || 'universal' }}"
+          VER="${{ steps.unpack.outputs.rufus_version }}"
+          SRC_APK="android/app/build/outputs/apk/${BUILD_TYPE}/app-${BUILD_TYPE}.apk"
+          if [ ! -f "$SRC_APK" ]; then
+            echo "::error::Expected APK not found at $SRC_APK"
+            ls -la android/app/build/outputs/apk/${BUILD_TYPE}/ || true
+            exit 1
+          fi
+
+          mkdir -p dist
+          OUT_NAME="Rufus-Android-v${VER}-${ABI}-${BUILD_TYPE}.apk"
+          cp "$SRC_APK" "dist/${OUT_NAME}"
+          (cd dist && sha256sum "${OUT_NAME}" > "${OUT_NAME}.sha256")
+          ls -lh dist/
+          echo "apk_name=${OUT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_path=dist/${OUT_NAME}" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Rufus for Android v${VER} Built Successfully!"
+            echo "- **APK:** \`${OUT_NAME}\`"
+            echo "- **ABI:** \`${ABI}\`"
+            echo "- **Variant:** \`${BUILD_TYPE}\` (signed & ready to install)"
+            echo "- **SHA-256:** \`$(awk '{print $1}' "dist/${OUT_NAME}.sha256")\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rufus-Android-v${{ steps.unpack.outputs.rufus_version }}-${{ inputs.abi || 'universal' }}
+          path: |
+            dist/*.apk
+            dist/*.sha256
+          retention-days: 30
+
+      - name: Create GitHub Release (Optional)
+        if: ${{ inputs.create_release == true }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-v${{ steps.unpack.outputs.rufus_version }}-${{ github.run_number }}
+          name: Rufus for Android v${{ steps.unpack.outputs.rufus_version }} (Build #${{ github.run_number }})
+          body: |
+            Native Android port of Rufus built directly from upstream Rufus v${{ steps.unpack.outputs.rufus_version }}.
+            - Zero-Root USB OTG Mass Storage (SCSI BOT 10/16)
+            - Native GPT/MBR, FAT32 (Large FAT32), NTFS 3.1, exFAT, ext2/3/4
+            - Authentic Rufus UEFI:NTFS, FreeDOS, ms-sys Boot Records & bled XZ/Zstandard
+            - Windows 10/11 User Experience (`autounattend.xml`)
+          files: |
+            dist/*.apk
+            dist/*.sha256
