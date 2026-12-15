@@ -181,7 +181,44 @@ jobs:
           else
             TASK="assembleRelease"
           fi
-          gradle "$TASK" -PrufusAbi="$ABI" --no-daemon --stacktrace
+
+          LOG_FILE="${{ runner.temp }}/gradle-build.log"
+          SUCCESS=0
+          for ATTEMPT in 1 2 3; do
+            echo "=== Gradle build attempt ${ATTEMPT}/3 (${TASK}, ABI=${ABI}) ==="
+            set +e
+            gradle "$TASK" -PrufusAbi="$ABI" --no-daemon \
+              -Dorg.gradle.internal.http.connectionTimeout=120000 \
+              -Dorg.gradle.internal.http.socketTimeout=120000 \
+              2>&1 | tee "$LOG_FILE"
+            RC=${PIPESTATUS[0]}
+            set -e
+            if [ "$RC" -eq 0 ]; then
+              SUCCESS=1
+              break
+            fi
+            # Retry automatically if a transient Maven/network download hiccup occurred
+            if grep -qE "Could not GET|Could not HEAD|downloadByCoords|Read timed out|Connection reset|502 Bad Gateway|503 Service Unavailable" "$LOG_FILE" && [ "$ATTEMPT" -lt 3 ]; then
+              echo "Transient Maven/network download error detected — retrying in 15s..."
+              sleep 15
+            else
+              break
+            fi
+          done
+
+          if [ "$SUCCESS" -ne 1 ]; then
+            echo ""
+            echo "================ CONCISE ERROR SUMMARY ================"
+            grep -E "FAILURE:|What went wrong:|^\* |> |^e: |error:|FAILED" "$LOG_FILE" | tail -n 60 || tail -n 60 "$LOG_FILE"
+            echo "======================================================="
+            {
+              echo "## ❌ Build Failed — Concise Error Summary"
+              echo '```text'
+              grep -E "FAILURE:|What went wrong:|^\* |> |^e: |error:|FAILED" "$LOG_FILE" | tail -n 60 || tail -n 60 "$LOG_FILE"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
 
       - name: Package & Checksum Final APK
         id: pkg
@@ -238,3 +275,4 @@ jobs:
           files: |
             dist/*.apk
             dist/*.sha256
+            
